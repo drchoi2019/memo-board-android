@@ -1,0 +1,9 @@
+.gradle/
+build/
+app/build/
+.gradle-bootstrap/
+local.properties
+keystore/
+.kotlin/
+.claude/
+.DS_Store
