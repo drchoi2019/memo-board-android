@@ -12,8 +12,10 @@ android {
         applicationId = "com.chs.memoboard"
         minSdk = 31
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
+        // ONNX Runtime brings 30 MB of native code for each processor type.
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     // Sign with the keystore kept in the project so reinstalls keep working on any Mac.
@@ -56,5 +58,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.12.4")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.9.4")
     implementation("androidx.core:core-ktx:1.17.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.29.0")   // AI voices
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

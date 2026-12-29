@@ -203,11 +203,17 @@ class Prefs(ctx: Context) {
     var sortAsc by mutableStateOf(sp.getBoolean("sortAsc", false))
         private set
 
+    /** The id of an AI voice for reading aloud, or empty for the phone's own. */
+    var voice by mutableStateOf(sp.getString("voice", "") ?: "")
+        private set
+
     fun setFont(v: Float) { fontSize = v.coerceIn(14f, 26f); sp.edit().putFloat("fs", fontSize).apply() }
     fun setLine(v: Float) { lineHeight = ((v * 10).roundToInt() / 10f).coerceIn(1.4f, 2.8f); sp.edit().putFloat("lh", lineHeight).apply() }
     fun useDark(v: Boolean) { dark = v; sp.edit().putBoolean("dark", v).apply() }
     fun changeMargin(v: Float) { margin = v.coerceIn(0f, 48f); sp.edit().putFloat("margin", margin).apply() }
     fun useMenuBottom(v: Boolean) { menuBottom = v; sp.edit().putBoolean("menuBottom", v).apply() }
+
+    fun useVoice(v: String) { voice = v; sp.edit().putString("voice", v).apply() }
 
     /** Picking the key already in use flips the direction, like the Mac app. */
     fun sortBy(key: String) {

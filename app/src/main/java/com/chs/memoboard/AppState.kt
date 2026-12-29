@@ -1,15 +1,20 @@
 package com.chs.memoboard
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -31,7 +36,7 @@ class AppState private constructor(context: Context) {
     val store = Store(ctx)
     val prefs = Prefs(ctx)
     val sync = SyncEngine(ctx, store)
-    val reader = Reader(ctx)
+    val reader = Reader(ctx, prefs)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     var hasToken by mutableStateOf(TokenStore.load(ctx) != null)
@@ -224,50 +229,90 @@ class AppState private constructor(context: Context) {
     }
 }
 
-/** Read-aloud with the phone's text-to-speech engine. */
-class Reader(ctx: Context) {
+/** Read-aloud with an AI voice if one is chosen, otherwise with the phone's text-to-speech engine. Call on the main thread. */
+class Reader(private val ctx: Context, private val prefs: Prefs) {
+    val neural = NeuralVoice(ctx)
+    val usesNeural get() = VoiceModel.of(prefs.voice)?.let { neural.isReady(it) } == true
     var speaking by mutableStateOf(false)
         private set
     private val main = Handler(Looper.getMainLooper())
     private var ready = false
+    private var failed = false
     private var waiting: String? = null
+    /** Counts the readings, so that late news of an old one is ignored. */
+    private var session = 0
     private lateinit var tts: TextToSpeech
 
+    private val audio = ctx.getSystemService(AudioManager::class.java)
+    private val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(
+            AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
+        )
+        .setOnAudioFocusChangeListener { if (it == AudioManager.AUDIOFOCUS_LOSS || it == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) stop() }
+        .build()
+
     init {
-        tts = TextToSpeech(ctx.applicationContext) { st ->
-            ready = st == TextToSpeech.SUCCESS
-            if (ready) {
-                val ko = Locale.KOREAN
-                tts.language = if (tts.isLanguageAvailable(ko) >= TextToSpeech.LANG_AVAILABLE) ko else Locale.getDefault()
-                tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {}
-                    override fun onDone(id: String?) { if (id == LAST) main.post { speaking = false } }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) { main.post { speaking = false } }
-                    override fun onStop(id: String?, interrupted: Boolean) { main.post { speaking = false } }
-                })
-                waiting?.let { waiting = null; speak(it) }
-            } else {
-                main.post { speaking = false }
-            }
+        tts = TextToSpeech(ctx) { st -> main.post { onEngine(st == TextToSpeech.SUCCESS) } }
+    }
+
+    private fun onEngine(ok: Boolean) {
+        ready = ok
+        failed = !ok
+        if (ok) {
+            val ko = Locale.KOREAN
+            tts.language = if (tts.isLanguageAvailable(ko) >= TextToSpeech.LANG_AVAILABLE) ko else Locale.getDefault()
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(id: String?) {}
+                override fun onDone(id: String?) { main.post { if (id == "$session:$LAST") finish() } }
+                @Deprecated("Deprecated in Java")
+                override fun onError(id: String?) { main.post { if (isCurrent(id)) finish() } }
+                override fun onStop(id: String?, interrupted: Boolean) { main.post { if (isCurrent(id)) finish() } }
+            })
+        }
+        waiting?.let { waiting = null; speakWithPhone(it) }
+    }
+
+    private fun isCurrent(id: String?) = id != null && id.startsWith("$session:")
+
+    /** [title] is what the notification shows. */
+    fun speak(title: String, text: String) {
+        stop()
+        speaking = true
+        audio.requestAudioFocus(focus)
+        ctx.startService(Intent(ctx, ReadingService::class.java).putExtra(ReadingService.TITLE, title))
+        if (usesNeural) {
+            neural.play(text, prefs.voice) { rest -> if (rest == null) finish() else speakWithPhone(rest) }
+        } else {
+            speakWithPhone(text)
         }
     }
 
-    fun speak(text: String) {
-        speaking = true
+    private fun speakWithPhone(text: String) {
+        if (failed) {
+            Toast.makeText(ctx, "This phone has no working text-to-speech engine", Toast.LENGTH_LONG).show()
+            return finish()
+        }
         if (!ready) { waiting = text; return }
         val parts = chunks(text)
-        if (parts.isEmpty()) { speaking = false; return }
+        if (parts.isEmpty()) return finish()
         parts.forEachIndexed { i, s ->
             tts.speak(s, if (i == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD, null,
-                if (i == parts.lastIndex) LAST else "part$i")
+                "$session:" + if (i == parts.lastIndex) LAST else "part$i")
         }
     }
 
     fun stop() {
         waiting = null
+        neural.stop()
         if (ready) tts.stop()
+        if (speaking) finish()
+    }
+
+    private fun finish() {
+        session++
         speaking = false
+        audio.abandonAudioFocusRequest(focus)
+        ctx.stopService(Intent(ctx, ReadingService::class.java))
     }
 
     /** Engines limit input length; split on lines, then hard-split anything still too long. */

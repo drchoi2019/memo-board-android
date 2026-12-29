@@ -1,8 +1,11 @@
 package com.chs.memoboard
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.view.Window
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -433,6 +436,7 @@ fun ViewScreen(app: AppState, localId: String, onBack: () -> Unit, onEdit: () ->
     val reader = app.reader
 
     DisposableEffect(localId) { onDispose { reader.stop() } }
+    val readAloud = rememberReadAloud(app)
     if (p == null || p.deleted) {
         LaunchedEffect(Unit) { onBack() }
         return
@@ -501,7 +505,7 @@ fun ViewScreen(app: AppState, localId: String, onBack: () -> Unit, onEdit: () ->
                 BarIcon(LineIcons.List, if (p.archived) "Archive" else "Posts", onClick = onBack)
                 Spacer(Modifier.weight(1f))
                 BarIcon(if (reader.speaking) LineIcons.Stop else LineIcons.Read, if (reader.speaking) "Stop reading" else "Read aloud") {
-                    if (reader.speaking) reader.stop() else reader.speak(p.title + "\n" + rest)
+                    if (reader.speaking) reader.stop() else readAloud(p.title, p.title + "\n" + rest)
                 }
                 BarIcon(LineIcons.Smaller, "Smaller text") { app.prefs.setFont(fs - 1) }
                 BarIcon(LineIcons.Larger, "Larger text") { app.prefs.setFont(fs + 1) }
@@ -720,6 +724,27 @@ fun ImageDialog(app: AppState, path: String, onClose: () -> Unit) {
     }
 }
 
+/** Starts reading a text under a title, asking once for the notification that holds the Stop button. */
+@Composable
+private fun rememberReadAloud(app: AppState): (title: String, text: String) -> Unit {
+    val ctx = LocalContext.current
+    val askNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    return { title, text ->
+        // Reading works without it.
+        if (Build.VERSION.SDK_INT >= 33 && ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            askNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+        app.reader.speak(title, text)
+    }
+}
+
+/** From the word at [cursor] to the end, or everything if nothing follows the cursor. */
+private fun textFrom(text: String, cursor: Int): String {
+    if (text.substring(cursor).isBlank()) return text
+    var start = cursor
+    while (start > 0 && !text[start - 1].isWhitespace()) start--
+    return text.substring(start)
+}
+
 // ---------- editor ----------
 @OptIn(FlowPreview::class)
 @Composable
@@ -760,9 +785,11 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
     LaunchedEffect(tags, attachments) { saveNow() }
     DisposableEffect(localId) {
         app.editorFlush = { saveNow() }
-        onDispose { app.editorFlush = null }
+        onDispose { app.editorFlush = null; app.reader.stop() }
     }
     BackHandler { finish() }
+    val reader = app.reader
+    val readAloud = rememberReadAloud(app)
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
         if (uris.isNotEmpty()) scope.launch {
@@ -793,6 +820,11 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
         )
         Row(Modifier.align(Alignment.TopEnd).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (note.isNotEmpty()) Text(note, style = ts(12f, pal.muted), modifier = Modifier.padding(end = 4.dp))
+            BarIcon(if (reader.speaking) LineIcons.Stop else LineIcons.Read, if (reader.speaking) "Stop reading" else "Read from cursor") {
+                val text = state.text.toString()
+                if (reader.speaking) reader.stop()
+                else if (text.isNotBlank()) readAloud(FrontMatter.splitTitle(text).first, textFrom(text, state.selection.min))
+            }
             BarIcon(LineIcons.Tag, "Tags", tags.size) { showTags = true }
             BarIcon(LineIcons.Attach, "Attach image", attachments.size) {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -921,6 +953,9 @@ fun SettingsScreen(app: AppState, onBack: () -> Unit) {
         }
 
         Spacer(Modifier.height(24.dp))
+        VoiceSection(app)
+
+        Spacer(Modifier.height(24.dp))
         Text("Sync", style = ts(17f, pal.text, weight = FontWeight.Bold))
         Text(status.ifEmpty { "—" }, style = ts(14f, pal.muted))
         TextButton(onClick = { app.requestSync() }) { Text("Sync now") }
@@ -930,6 +965,51 @@ fun SettingsScreen(app: AppState, onBack: () -> Unit) {
         UpdateSection()
         Spacer(Modifier.height(40.dp))
     }
+}
+
+/** Android soon halts the app once the screen is off, and with it a download that runs in the app. */
+@Composable
+fun KeepScreenOn(on: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(on) {
+        view.keepScreenOn = on
+        onDispose { view.keepScreenOn = false }
+    }
+}
+
+@Composable
+fun VoiceSection(app: AppState) {
+    val pal = LocalPalette.current
+    val neural = app.reader.neural
+    KeepScreenOn(neural.downloading != null)
+
+    Text("Read aloud", style = ts(17f, pal.text, weight = FontWeight.Bold))
+    Spacer(Modifier.height(8.dp))
+    Chip("Phone voice", !app.reader.usesNeural) { app.prefs.useVoice("") }
+    VoiceModel.entries.forEach { model ->
+        Spacer(Modifier.height(14.dp))
+        Text(model.title, style = ts(14f, pal.muted))
+        if (neural.isReady(model)) {
+            Spacer(Modifier.height(6.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                model.voices.forEach { v -> Chip(v.label, app.prefs.voice == v.id) { app.prefs.useVoice(v.id) } }
+            }
+            TextButton(onClick = {
+                app.reader.stop()
+                if (VoiceModel.of(app.prefs.voice) == model) app.prefs.useVoice("")
+                neural.delete(model)
+            }) { Text("Delete", color = pal.danger) }
+        } else if (neural.downloading == model) {
+            Text("Downloading… ${neural.progress}%. Keep this app open.", style = ts(14f, pal.text))
+        } else {
+            TextButton(enabled = neural.downloading == null, onClick = {
+                neural.download(model) { app.prefs.useVoice(model.voices.first().id) }
+            }) { Text("Download") }
+        }
+    }
+    if (neural.message.isNotEmpty()) Text(neural.message, style = ts(14f, pal.muted))
+    Text("These voices run on this phone; nothing you read is sent anywhere. Pocket TTS: Kyutai and ummjevel, CC BY 4.0. Supertonic 3: Supertone, OpenRAIL-M.",
+        style = ts(13f, pal.muted))
 }
 
 @Composable
