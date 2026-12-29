@@ -79,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -96,8 +97,12 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -119,6 +124,7 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.BreakIterator
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -443,8 +449,24 @@ fun ViewScreen(app: AppState, localId: String, onBack: () -> Unit, onEdit: () ->
     }
     val rest = remember(p.body, p.title) { p.rest() }
 
+    var screen by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var body by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var bodyLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val barHeight = with(LocalDensity.current) { 48.dp.toPx() }
+    /** From the first sentence on the screen, or from the title while the start of the text is there. */
+    fun textOnScreen(): String {
+        val all = p.title + "\n" + rest
+        val s = screen?.takeIf { it.isAttached } ?: return all
+        val b = body?.takeIf { it.isAttached } ?: return all
+        val layout = bodyLayout ?: return all
+        // The menu bar covers the text at one end.
+        val top = s.localPositionOf(b, Offset.Zero).y
+        val from = firstSentence(layout, (if (bottom) 0f else barHeight) - top, s.size.height - (if (bottom) barHeight else 0f) - top)
+        return if (from == 0 || rest.substring(from).isBlank()) all else rest.substring(from)
+    }
+
     // Tap the middle of the screen to show or hide the menu bar. The bar floats over the text so nothing jumps.
-    Box(Modifier.fillMaxSize().pointerInput(Unit) {
+    Box(Modifier.fillMaxSize().onGloballyPositioned { screen = it }.pointerInput(Unit) {
         detectTapGestures(onTap = { o -> if (o.y > size.height * 0.25f && o.y < size.height * 0.75f) menu = !menu })
     }) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = margin)) {
@@ -458,7 +480,10 @@ fun ViewScreen(app: AppState, localId: String, onBack: () -> Unit, onEdit: () ->
                 p.tags.forEach { Chip(it, false) {} }
             }
             Spacer(Modifier.height(16.dp))
-            SelectionContainer { Text(rest, style = ts(fs, pal.text, lh).copy(textAlign = TextAlign.Justify)) }
+            SelectionContainer {
+                Text(rest, style = ts(fs, pal.text, lh).copy(textAlign = TextAlign.Justify),
+                    onTextLayout = { bodyLayout = it }, modifier = Modifier.onGloballyPositioned { body = it })
+            }
             if (p.attachments.isNotEmpty()) {
                 Spacer(Modifier.height(20.dp))
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -505,7 +530,7 @@ fun ViewScreen(app: AppState, localId: String, onBack: () -> Unit, onEdit: () ->
                 BarIcon(LineIcons.List, if (p.archived) "Archive" else "Posts", onClick = onBack)
                 Spacer(Modifier.weight(1f))
                 BarIcon(if (reader.speaking) LineIcons.Stop else LineIcons.Read, if (reader.speaking) "Stop reading" else "Read aloud") {
-                    if (reader.speaking) reader.stop() else readAloud(p.title, p.title + "\n" + rest)
+                    if (reader.speaking) reader.stop() else readAloud(p.title, textOnScreen())
                 }
                 BarIcon(LineIcons.Smaller, "Smaller text") { app.prefs.setFont(fs - 1) }
                 BarIcon(LineIcons.Larger, "Larger text") { app.prefs.setFont(fs + 1) }
@@ -737,12 +762,20 @@ private fun rememberReadAloud(app: AppState): (title: String, text: String) -> U
     }
 }
 
-/** From the word at [cursor] to the end, or everything if nothing follows the cursor. */
-private fun textFrom(text: String, cursor: Int): String {
-    if (text.substring(cursor).isBlank()) return text
-    var start = cursor
-    while (start > 0 && !text[start - 1].isWhitespace()) start--
-    return text.substring(start)
+/** Where the first sentence that begins between [top] and [bottom] starts; if none does, the first line there. */
+private fun firstSentence(layout: TextLayoutResult, top: Float, bottom: Float): Int {
+    val text = layout.layoutInput.text.text
+    // The start of the text is on the screen, or none of it is.
+    if (top <= 0f || top >= layout.size.height) return 0
+    var line = layout.getLineForVerticalPosition(top)
+    // A line that is mostly cut off does not count.
+    if ((layout.getLineTop(line) + layout.getLineBottom(line)) / 2 < top && line < layout.lineCount - 1) line++
+    val start = layout.getLineStart(line)
+    val sentences = BreakIterator.getSentenceInstance(Locale.KOREAN).apply { setText(text) }
+    if (start >= text.length || sentences.isBoundary(start)) return start
+    val next = sentences.following(start)
+    val seen = next != BreakIterator.DONE && next < text.length && layout.getLineTop(layout.getLineForOffset(next)) < bottom
+    return if (seen) next else start
 }
 
 // ---------- editor ----------
@@ -785,11 +818,9 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
     LaunchedEffect(tags, attachments) { saveNow() }
     DisposableEffect(localId) {
         app.editorFlush = { saveNow() }
-        onDispose { app.editorFlush = null; app.reader.stop() }
+        onDispose { app.editorFlush = null }
     }
     BackHandler { finish() }
-    val reader = app.reader
-    val readAloud = rememberReadAloud(app)
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
         if (uris.isNotEmpty()) scope.launch {
@@ -820,11 +851,6 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
         )
         Row(Modifier.align(Alignment.TopEnd).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (note.isNotEmpty()) Text(note, style = ts(12f, pal.muted), modifier = Modifier.padding(end = 4.dp))
-            BarIcon(if (reader.speaking) LineIcons.Stop else LineIcons.Read, if (reader.speaking) "Stop reading" else "Read from cursor") {
-                val text = state.text.toString()
-                if (reader.speaking) reader.stop()
-                else if (text.isNotBlank()) readAloud(FrontMatter.splitTitle(text).first, textFrom(text, state.selection.min))
-            }
             BarIcon(LineIcons.Tag, "Tags", tags.size) { showTags = true }
             BarIcon(LineIcons.Attach, "Attach image", attachments.size) {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
