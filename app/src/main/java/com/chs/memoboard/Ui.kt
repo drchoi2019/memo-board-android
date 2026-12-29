@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -66,6 +67,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -401,6 +403,8 @@ object LineIcons {
         "M12 2V5M12 19V22M2 12H5M19 12H22M4.9 4.9L7 7M17 17L19.1 19.1M4.9 19.1L7 17M17 7L19.1 4.9")
     val Tag = icon("tag", "M3 12V4H11L20 13L13 20Z", "M7.5 7.5H7.6")
     val Attach = icon("attach", "M20 11L12 19A5 5 0 0 1 5 12L13 4A3.5 3.5 0 0 1 18 9L10.5 16.5A2 2 0 0 1 7.5 13.5L14.5 6.5")
+    val Mic = icon("mic", "M12 3A3 3 0 0 1 15 6V11A3 3 0 0 1 9 11V6A3 3 0 0 1 12 3Z", "M5 11A7 7 0 0 0 19 11", "M12 18V21")
+    val Cancel = icon("cancel", "M6 6L18 18M18 6L6 18")
     val Done = icon("done", "M5 12.5L10 17.5L19 7")
     val Back = icon("back", "M15 5L8 12L15 19")
     val Pin = icon("pin", "M12 3A3.4 3.4 0 1 1 12 9.8A3.4 3.4 0 1 1 12 3Z", "M12 9.8V21")
@@ -796,6 +800,9 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
     val lh = app.prefs.lineHeight
 
     var edited by remember(localId) { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    val dictation = app.dictation
+    var askKey by remember { mutableStateOf(false) }
 
     fun saveNow() {
         val text = state.text.toString()
@@ -806,6 +813,7 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
         if (edited) app.saveLocal(localId, text, tags, attachments)
     }
     fun finish() {
+        dictation.finish()
         saveNow()
         app.requestSync(500)
         onDone()
@@ -818,7 +826,17 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
     LaunchedEffect(tags, attachments) { saveNow() }
     DisposableEffect(localId) {
         app.editorFlush = { saveNow() }
-        onDispose { app.editorFlush = null }
+        dictation.onText = { text ->
+            state.edit {
+                val from = selection.min
+                val before = if (from > 0) charAt(from - 1) else ' '
+                val add = if (before.isWhitespace()) text else " $text"
+                replace(from, selection.max, add)
+                placeCursorBeforeCharAt(from + add.length)
+            }
+            saveNow()
+        }
+        onDispose { app.editorFlush = null; dictation.onText = null }
     }
     BackHandler { finish() }
 
@@ -830,6 +848,21 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
             note = if (added.size == uris.size) "Attached ${added.size}" else "Attached ${added.size} of ${uris.size}"
         }
     }
+
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) dictation.start() else note = "Allow the microphone in Android settings"
+    }
+    fun dictate() {
+        note = ""
+        when {
+            dictation.phase == Dictation.Phase.Recording -> dictation.finish()
+            !dictation.hasKey -> askKey = true
+            ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED ->
+                micPermission.launch(Manifest.permission.RECORD_AUDIO)
+            else -> { app.reader.stop(); dictation.start() }
+        }
+    }
+    KeepScreenOn(dictation.phase != Dictation.Phase.Idle)
 
     Box(Modifier.fillMaxSize().background(pal.bg)) {
         BasicTextField(
@@ -850,7 +883,21 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
                 },
         )
         Row(Modifier.align(Alignment.TopEnd).padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (note.isNotEmpty()) Text(note, style = ts(12f, pal.muted), modifier = Modifier.padding(end = 4.dp))
+            when (dictation.phase) {
+                Dictation.Phase.Idle -> {
+                    if (note.isNotEmpty()) Text(note, style = ts(12f, pal.muted), modifier = Modifier.padding(end = 4.dp))
+                    BarIcon(LineIcons.Mic, "Dictate") { dictate() }
+                }
+                Dictation.Phase.Recording -> {
+                    Text("● %d:%02d · %s".format(dictation.seconds / 60, dictation.seconds % 60, app.words.current.name),
+                        style = ts(12f, pal.danger), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(end = 4.dp).widthIn(max = 140.dp))
+                    BarIcon(LineIcons.Cancel, "Cancel dictation") { dictation.cancel() }
+                    BarIcon(LineIcons.Stop, "Finish dictation") { dictate() }
+                }
+                Dictation.Phase.Transcribing ->
+                    Text("Transcribing…", style = ts(12f, pal.muted), modifier = Modifier.padding(end = 4.dp))
+            }
             BarIcon(LineIcons.Tag, "Tags", tags.size) { showTags = true }
             BarIcon(LineIcons.Attach, "Attach image", attachments.size) {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
@@ -860,6 +907,22 @@ fun EditScreen(app: AppState, localId: String, onDone: () -> Unit) {
     }
 
     if (showTags) TagDialog(app.allTags(), tags) { tags = it; showTags = false; focus.requestFocus() }
+    if (askKey) AlertDialog(
+        onDismissRequest = { askKey = false },
+        confirmButton = { TextButton(onClick = { askKey = false }) { Text("Close") } },
+        text = { Column { GeminiKeySection(app) } },
+        containerColor = pal.bg,
+    )
+    dictation.error?.let { e ->
+        AlertDialog(
+            onDismissRequest = {},
+            confirmButton = { TextButton(onClick = { dictation.retry() }) { Text("Try Again") } },
+            dismissButton = { TextButton(onClick = { dictation.discard() }) { Text("Discard", color = pal.danger) } },
+            title = { Text("Dictation failed", style = ts(18f, pal.text, weight = FontWeight.Bold)) },
+            text = { Text(e, style = ts(15f, pal.text)) },
+            containerColor = pal.bg,
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -982,6 +1045,12 @@ fun SettingsScreen(app: AppState, onBack: () -> Unit) {
         VoiceSection(app)
 
         Spacer(Modifier.height(24.dp))
+        GeminiKeySection(app)
+
+        Spacer(Modifier.height(24.dp))
+        WordListSection(app)
+
+        Spacer(Modifier.height(24.dp))
         Text("Sync", style = ts(17f, pal.text, weight = FontWeight.Bold))
         Text(status.ifEmpty { "—" }, style = ts(14f, pal.muted))
         TextButton(onClick = { app.requestSync() }) { Text("Sync now") }
@@ -1036,6 +1105,86 @@ fun VoiceSection(app: AppState) {
     if (neural.message.isNotEmpty()) Text(neural.message, style = ts(14f, pal.muted))
     Text("These voices run on this phone; nothing you read is sent anywhere. Pocket TTS: Kyutai and ummjevel, CC BY 4.0. Supertonic 3: Supertone, OpenRAIL-M.",
         style = ts(13f, pal.muted))
+}
+
+@Composable
+fun GeminiKeySection(app: AppState) {
+    val pal = LocalPalette.current
+    val ctx = LocalContext.current
+    var input by remember { mutableStateOf("") }
+
+    Text("Dictation", style = ts(17f, pal.text, weight = FontWeight.Bold))
+    Text("Recordings are sent to Google Gemini. With a free key, Google may use them to improve its products. The key is stored encrypted on this phone and never synced.",
+        style = ts(14f, pal.muted))
+    Spacer(Modifier.height(8.dp))
+    Field(input, { input = it }, "Gemini API key", password = true)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextButton(enabled = input.isNotBlank(), onClick = { app.dictation.saveKey(input.trim()); input = "" }) { Text("Save") }
+        TextButton(enabled = app.dictation.hasKey, onClick = { app.dictation.saveKey(null) }) { Text("Remove", color = pal.danger) }
+        TextButton(onClick = {
+            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+        }) { Text("Get a key") }
+    }
+    if (app.dictation.hasKey) Text("A key is saved on this phone.", style = ts(14f, pal.muted))
+}
+
+/** Names for each work, shared with the Mac app. The chosen list is the one dictation uses. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun WordListSection(app: AppState) {
+    val pal = LocalPalette.current
+    val words = app.words
+    val current = words.current
+    var naming by remember { mutableStateOf<String?>(null) }   // "new" or "rename"
+    var name by remember { mutableStateOf("") }
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    Text("Dictation word lists", style = ts(17f, pal.text, weight = FontWeight.Bold))
+    Text("One name per line. To fix a name that is often misheard, add the wrong spellings after “=”.\nExample:  서연우 = 서여누, 서연호",
+        style = ts(14f, pal.muted))
+    Spacer(Modifier.height(8.dp))
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        words.lists.forEach { l -> Chip(l.name, l.id == current.id) { words.select(l.id) } }
+    }
+    Spacer(Modifier.height(8.dp))
+    key(current.id) {
+        BasicTextField(
+            value = current.text,
+            onValueChange = { words.updateCurrent(text = it) },
+            textStyle = ts(16f, pal.text, 1.6f),
+            cursorBrush = SolidColor(pal.accent),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 260.dp)
+                .clip(RoundedCornerShape(8.dp)).background(pal.panel)
+                .border(1.dp, pal.border, RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 9.dp),
+        )
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { name = ""; naming = "new" }) { Text("New") }
+        TextButton(onClick = { name = current.name; naming = "rename" }) { Text("Rename") }
+        TextButton(onClick = { confirmDelete = true }) { Text("Delete", color = pal.danger) }
+    }
+
+    if (naming != null) AlertDialog(
+        onDismissRequest = { naming = null },
+        confirmButton = {
+            TextButton(enabled = name.isNotBlank(), onClick = {
+                if (naming == "new") words.add(name.trim()) else words.updateCurrent(name = name.trim())
+                naming = null
+            }) { Text("OK") }
+        },
+        dismissButton = { TextButton(onClick = { naming = null }) { Text("Cancel") } },
+        title = { Text(if (naming == "new") "New word list" else "Rename word list", style = ts(18f, pal.text, weight = FontWeight.Bold)) },
+        text = { Field(name, { name = it }, "Name") },
+        containerColor = pal.bg,
+    )
+    if (confirmDelete) AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        confirmButton = { TextButton(onClick = { confirmDelete = false; words.removeCurrent() }) { Text("Delete", color = pal.danger) } },
+        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        title = { Text("Delete “${current.name}”?", style = ts(18f, pal.text, weight = FontWeight.Bold)) },
+        text = { Text("It is deleted on your other devices too.", style = ts(15f, pal.text)) },
+        containerColor = pal.bg,
+    )
 }
 
 @Composable

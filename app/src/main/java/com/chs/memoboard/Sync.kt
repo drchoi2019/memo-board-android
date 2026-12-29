@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Push: upload attachments, then changed/new/deleted posts, then rewrite posts/index.json.
  * If a post changed on both sides, the GitHub version stays and this phone's text becomes a new "(conflict)" post.
  */
-class SyncEngine(private val ctx: Context, private val store: Store) {
+class SyncEngine(private val ctx: Context, private val store: Store, private val words: WordLists) {
     val status = MutableStateFlow("")
     val busy = MutableStateFlow(false)
 
@@ -87,6 +87,7 @@ class SyncEngine(private val ctx: Context, private val store: Store) {
         val changed = push(gh, remote, remoteComments)
         pushComments(gh, remoteComments)
         if (changed) writeIndex(gh, tree["posts/index.json"])
+        if (!words.sync(gh, tree[WordLists.PATH])) again = true
     }
 
     private fun uploadAttachments(gh: GitHub) {

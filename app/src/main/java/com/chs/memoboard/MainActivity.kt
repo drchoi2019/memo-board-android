@@ -36,6 +36,12 @@ class MainActivity : ComponentActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        // Android silences the microphone of an app in the background.
+        app.dictation.finish()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         netCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         super.onDestroy()

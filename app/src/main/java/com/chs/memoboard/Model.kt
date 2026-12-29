@@ -222,7 +222,7 @@ class Prefs(ctx: Context) {
     }
 }
 
-/** GitHub token, encrypted with a key that never leaves the Android Keystore. */
+/** GitHub token and Gemini key, encrypted with a key that never leaves the Android Keystore. */
 object TokenStore {
     private const val ALIAS = "memoboard_token_key"
     private const val PREF = "token"
@@ -240,16 +240,16 @@ object TokenStore {
         return gen.generateKey()
     }
 
-    fun save(ctx: Context, token: String?) {
+    fun save(ctx: Context, token: String?, name: String = PREF) {
         val sp = ctx.getSharedPreferences("secure", Context.MODE_PRIVATE)
-        if (token.isNullOrBlank()) { sp.edit().remove(PREF).apply(); return }
+        if (token.isNullOrBlank()) { sp.edit().remove(name).apply(); return }
         val c = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
         val out = c.iv + c.doFinal(token.toByteArray())
-        sp.edit().putString(PREF, Base64.encodeToString(out, Base64.NO_WRAP)).apply()
+        sp.edit().putString(name, Base64.encodeToString(out, Base64.NO_WRAP)).apply()
     }
 
-    fun load(ctx: Context): String? {
-        val s = ctx.getSharedPreferences("secure", Context.MODE_PRIVATE).getString(PREF, null) ?: return null
+    fun load(ctx: Context, name: String = PREF): String? {
+        val s = ctx.getSharedPreferences("secure", Context.MODE_PRIVATE).getString(name, null) ?: return null
         return runCatching {
             val all = Base64.decode(s, Base64.NO_WRAP)
             val c = Cipher.getInstance("AES/GCM/NoPadding")

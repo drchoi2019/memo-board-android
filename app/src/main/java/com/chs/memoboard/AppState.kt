@@ -35,7 +35,9 @@ class AppState private constructor(context: Context) {
     val ctx: Context = context.applicationContext
     val store = Store(ctx)
     val prefs = Prefs(ctx)
-    val sync = SyncEngine(ctx, store)
+    val words = WordLists(ctx)
+    val dictation = Dictation(ctx, words)
+    val sync = SyncEngine(ctx, store, words)
     val reader = Reader(ctx, prefs)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
@@ -51,6 +53,8 @@ class AppState private constructor(context: Context) {
     }
 
     init {
+        words.onEdit = { requestSync(5000) }
+
         // Older builds stored a post's GitHub sha without its archived flag, and pull skips posts whose
         // sha matches. Once per data version, forget clean posts' shas so the next sync re-reads them.
         val sp = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
