@@ -513,14 +513,12 @@ fun ViewScreen(app: AppState, localId: String, onBack: () -> Unit, onEdit: () ->
                 }
             }
             Spacer(Modifier.height(24.dp))
-            HorizontalDivider(color = pal.border)
-            Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Spacer(Modifier.weight(1f))
-                if (app.hasToken && p.archived) {
+            if (app.hasToken && p.archived) {
+                HorizontalDivider(color = pal.border)
+                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Spacer(Modifier.weight(1f))
                     TextButton(onClick = { app.unarchive(localId); onBack() }) { Text("Restore") }
                     TextButton(onClick = { confirmDelete = true }) { Text("Delete permanently", color = pal.danger) }
-                } else if (app.hasToken) {
-                    TextButton(onClick = { app.archive(localId); onBack() }) { Text("Move to archive", color = pal.danger) }
                 }
             }
             Spacer(Modifier.height(if (bottom) 64.dp else 40.dp))
@@ -554,6 +552,10 @@ fun ViewScreen(app: AppState, localId: String, onBack: () -> Unit, onEdit: () ->
                         DropdownMenuItem(
                             text = { Text("History", style = ts(15f, pal.text)) },
                             onClick = { more = false; onHistory() },
+                        )
+                        if (app.hasToken && !p.archived) DropdownMenuItem(
+                            text = { Text("Move to archive", style = ts(15f, pal.danger)) },
+                            onClick = { more = false; app.archive(localId); onBack() },
                         )
                     }
                 }
